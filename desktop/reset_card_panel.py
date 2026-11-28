@@ -25,6 +25,9 @@ from app_config import MIN_EXPIRY_RESERVE_SECONDS
 from forecast_logic import ForecastStore, demo_forecasts
 from forecast_sources import SOURCES, collect_forecasts
 from forecast_widgets import ForecastSection, ForecastFloating
+from natural_floating import NaturalFloating
+from natural_reset import read_natural_snapshot
+from natural_api import read_account_snapshot
 
 BG = "#F0F5F8"
 NAVY = "#102C40"
@@ -107,7 +110,20 @@ class Panel:
         self.forecast_floating_enabled = tk.BooleanVar(value=bool(self.settings.get("forecastFloating", True)))
         self.forecast_topmost = tk.BooleanVar(value=bool(self.settings.get("forecastTopmost", True)))
         self.forecast_window = None
+        self.natural_enabled = tk.BooleanVar(value=bool(self.settings.get("naturalFloating", True)))
+        self.natural_topmost = tk.BooleanVar(value=bool(self.settings.get("naturalTopmost", True)))
+        self.natural_window = None
+        self.natural_snapshot = {"windows": [], "status": "正在读取额度窗口"}
+        self.natural_results = queue.Queue()
+        self.natural_busy = False
+        self.natural_next = 0.0
         if demo:
+            stamp = utcnow()
+            self.natural_snapshot = {"source": "演示数据", "observedAt": stamp.isoformat(), "windows": [
+                {"slot": "primary", "label": "5 小时窗口", "minutes": 300, "usedPercent": 72,
+                 "resetsAt": (stamp + timedelta(minutes=38)).isoformat()},
+                {"slot": "secondary", "label": "周窗口", "minutes": 10080, "usedPercent": 35,
+                 "resetsAt": (stamp + timedelta(days=2)).isoformat()}]}
             self.forecast_store.update(demo_forecasts())
         self.build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -222,6 +238,16 @@ class Panel:
         scroll.pack(side="right", fill="y")
         self.detail = tk.Label(body, text="", bg=BG, fg=MUTED, justify="left", anchor="w", font=("Microsoft YaHei UI", 9), wraplength=1060)
         self.detail.pack(fill="x", pady=(9, 8))
+        natural_bar = tk.Frame(body, bg=WHITE, padx=12, pady=6)
+        natural_bar.pack(fill="x", pady=(0, 8))
+        tk.Label(natural_bar, text="个人额度自然重置", bg=WHITE, fg=TEXT,
+                 font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+        self.natural_switch = tk.Checkbutton(natural_bar, text="自然重置倒计时悬浮窗", variable=self.natural_enabled,
+                                             command=self.toggle_floating, bg=WHITE, activebackground=WHITE)
+        self.natural_switch.pack(side="left", padx=12)
+        self.natural_topmost_switch = tk.Checkbutton(natural_bar, text="自然重置窗置顶", variable=self.natural_topmost,
+                                                     command=self.toggle_floating, bg=WHITE, activebackground=WHITE)
+        self.natural_topmost_switch.pack(side="left")
         self.forecast_section = ForecastSection(
             body, lambda: self.request_forecasts(manual=True), self.toggle_forecasts, self.open_forecast_url,
             self.forecast_enabled, self.forecast_floating_enabled, self.forecast_topmost,
@@ -241,7 +267,8 @@ class Panel:
         self.settings.update(sound=self.sound.get(), autoLive=self.auto_live.get(),
                              floatingCountdown=self.floating_enabled.get(), floatingTopmost=self.floating_topmost.get(),
                              publicForecasts=self.forecast_enabled.get(), forecastFloating=self.forecast_floating_enabled.get(),
-                             forecastTopmost=self.forecast_topmost.get())
+                             forecastTopmost=self.forecast_topmost.get(), naturalFloating=self.natural_enabled.get(),
+                             naturalTopmost=self.natural_topmost.get())
         try:
             save_json(self.data_dir / "settings.json", self.settings)
         except OSError as exc:
@@ -277,7 +304,63 @@ class Panel:
             self.floating_window.close()
             self.floating_window = None
         self.update_forecast_floating(now)
+        self.update_natural_floating(now)
         self.position_notice()
+
+    def hide_natural_floating(self):
+        self.natural_enabled.set(False)
+        self.toggle_floating()
+
+    def poll_natural(self):
+        if not self.natural_results.empty():
+            self.natural_snapshot = self.natural_results.get_nowait()
+            self.natural_busy = False
+            # Fetch once more shortly after the next reported deadline.
+            now = utcnow()
+            offsets = [(at - now).total_seconds() for window in self.natural_snapshot["windows"]
+                       if (at := parse_time(window.get("resetsAt")))]
+            future = [seconds for seconds in offsets if seconds > 0]
+            delay = min(300, max(10, min(future) + 2)) if future else 300
+            if any(-300 < seconds <= 0 for seconds in offsets):
+                delay = min(delay, 60)
+            self.natural_next = time.monotonic() + delay
+        if self.demo or self.natural_busy or not self.natural_enabled.get() or time.monotonic() < self.natural_next:
+            return
+        self.natural_busy = True
+
+        def worker():
+            try:
+                try:
+                    snapshot = read_account_snapshot()
+                except OSError:
+                    snapshot = read_natural_snapshot()
+            except (OSError, ValueError):
+                snapshot = {"windows": [], "status": "额度暂时无法读取，稍后重试"}
+            self.natural_results.put(snapshot)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def natural_offsets(self):
+        offset = (FloatingCountdown.HEIGHT + 12 if self.floating_window else 0)
+        offset += ForecastFloating.HEIGHT + 12 if self.forecast_window else 0
+        _, top, _, bottom = work_area(self.root)
+        if offset + NaturalFloating.HEIGHT + NaturalFloating.MARGIN > bottom - top:
+            width = max(FloatingCountdown.WIDTH if self.floating_window else 0,
+                        ForecastFloating.WIDTH if self.forecast_window else 0)
+            return 0, width + 12
+        return offset, 0
+
+    def update_natural_floating(self, now=None):
+        if self.natural_enabled.get():
+            if self.natural_window is None:
+                self.natural_window = NaturalFloating(self.root, self.hide_natural_floating,
+                                                      self.open_main_panel, self.natural_topmost.get())
+            self.natural_window.set_topmost(self.natural_topmost.get())
+            self.natural_window.render(self.natural_snapshot, now)
+            self.natural_window.position(*self.natural_offsets())
+        elif self.natural_window is not None:
+            self.natural_window.close()
+            self.natural_window = None
 
     def toggle_forecasts(self):
         self.save_settings()
@@ -409,12 +492,21 @@ class Panel:
                 bottom -= FloatingCountdown.HEIGHT + 52
             if self.forecast_window is not None:
                 bottom -= ForecastFloating.HEIGHT + 12
+            natural_in_second_column = False
+            if self.natural_window is not None:
+                _, horizontal_offset = self.natural_offsets()
+                natural_in_second_column = bool(horizontal_offset)
+                if not natural_in_second_column:
+                    bottom -= NaturalFloating.HEIGHT + 12
             x, y = right - width - margin, bottom - height - margin
-            if y < top + 32 and (self.floating_window or self.forecast_window):
+            if y < top + 32 and (self.floating_window or self.forecast_window or self.natural_window):
                 # On short screens put the notice beside the countdown column.
                 column_width = max(FloatingCountdown.WIDTH if self.floating_window else 0,
-                                   ForecastFloating.WIDTH if self.forecast_window else 0)
+                                   ForecastFloating.WIDTH if self.forecast_window else 0,
+                                   NaturalFloating.WIDTH if self.natural_window and not natural_in_second_column else 0)
                 x, y = right - column_width - width - margin - 12, desktop_bottom - height - margin
+                if natural_in_second_column:
+                    y -= NaturalFloating.HEIGHT + 52  # Allow for the native notice title bar.
             x, y = max(left, x), max(top + 32, y)
             self.last_notice.geometry(f"{width}x{height}+{x}+{y}")
 
@@ -571,6 +663,7 @@ class Panel:
     def tick(self):
         if self.closed:
             return
+        self.poll_natural()
         self.drain()
         self.drain_controls()
         self.drain_forecasts()
@@ -801,12 +894,34 @@ class Panel:
         self.root.update()
         assert self.floating_window.window.winfo_viewable(), "重新开启悬浮窗未生效"
         assert load_json(self.data_dir / "settings.json", {}).get("floatingCountdown") is True
+        self.natural_enabled.set(True)
+        self.natural_topmost.set(True)
+        self.toggle_floating()
+        self.root.update_idletasks()
+        self.smoke_natural()
         self.smoke_postpone_before = parse_time(automatic_use_view(self.model)["triggerAt"])
         self.smoke_other_triggers = [item.get("nextAttemptAt") or item["triggerAt"] for item in self.demo_snapshot["cards"][1:]]
         self.smoke_live_before = copy.deepcopy(self.model.live)
         self.smoke_postpone_count = 0
         self.smoke_postpone_deadline = time.monotonic() + 15
         self.root.after(100, self.smoke_postpone)
+
+    def smoke_natural(self):
+        window = self.natural_window
+        for slot in ("primary", "secondary"):
+            assert window.panels[slot].winfo_ismapped(), "缺少自然重置额度窗口"
+            assert "北京时间" in window.targets[slot].cget("text")
+        assert window.observed.winfo_rooty() + window.observed.winfo_height() <= window.window.winfo_rooty() + window.window.winfo_height()
+        self.natural_topmost_switch.invoke()
+        assert not window.window.attributes("-topmost")
+        assert load_json(self.data_dir / "settings.json", {}).get("naturalTopmost") is False
+        self.natural_topmost_switch.invoke()
+        window.hide_button.invoke()
+        assert self.natural_window is None
+        assert load_json(self.data_dir / "settings.json", {}).get("naturalFloating") is False
+        self.natural_switch.invoke()
+        assert self.natural_window is not None
+        assert load_json(self.data_dir / "settings.json", {}).get("naturalFloating") is True
 
     def smoke_forecast_trust(self):
         # A deliberately uncertain fixture exercises explicit user choice;
@@ -888,6 +1003,7 @@ class Panel:
         assert self.last_notice.winfo_viewable(), "提醒弹窗在最小化后不可见"
         assert self.floating_window.window.winfo_viewable(), "主窗口最小化后倒计时不可见"
         assert self.forecast_window.window.winfo_viewable(), "主窗口最小化后预告倒计时不可见"
+        assert self.natural_window.window.winfo_viewable(), "主窗口最小化后自然重置倒计时不可见"
         corner = self.floating_window.window
         def overlap(first, second):
             return (first.winfo_rootx() < second.winfo_rootx() + second.winfo_width()
@@ -898,16 +1014,22 @@ class Panel:
         forecast_corner = self.forecast_window.window
         assert forecast_corner.winfo_rooty() + forecast_corner.winfo_height() <= corner.winfo_rooty(), "两个倒计时悬浮窗重叠"
         assert not overlap(self.last_notice, forecast_corner), "提醒与预告倒计时重叠"
+        natural_corner = self.natural_window.window
+        assert not overlap(natural_corner, corner) and not overlap(natural_corner, forecast_corner)
+        assert not overlap(self.last_notice, natural_corner), "提醒与自然重置倒计时重叠"
         from unittest.mock import patch
         area = work_area(self.root)
-        short_area = (area[0], area[1], max(area[2], area[0] + 1000), area[1] + 680)
+        short_area = (area[0], area[1], max(area[2], area[0] + 1000), area[1] + 620)
         with patch.object(sys.modules[__name__], "work_area", return_value=short_area), \
                 patch("forecast_widgets.work_area", return_value=short_area), \
+                patch("natural_floating.work_area", return_value=short_area), \
                 patch("floating_countdown.work_area", return_value=short_area):
             self.update_floating()
             self.root.update()
             assert not overlap(self.last_notice, corner), "短屏提醒遮挡卡片浮窗"
             assert not overlap(self.last_notice, forecast_corner), "短屏提醒遮挡预告浮窗"
+            assert not overlap(natural_corner, corner) and not overlap(natural_corner, forecast_corner)
+            assert not overlap(self.last_notice, natural_corner), "短屏提醒遮挡自然重置浮窗"
         self.update_floating()
         self.root.update()
         result = {"uiSmoke": "passed", "rows": 3, "notification": "created_and_closed",
@@ -925,6 +1047,8 @@ class Panel:
         result.update(uncertainForecastVisibleWithoutCountdown=True, configuredPublicSources=len(SOURCES), requestedSiteAdaptersBundled=True)
         result.update(manualForecastTrustStartsCountdown=True, manualForecastTrustPersisted=True,
                       manualForecastTrustKeepsEvidenceGrade=True, manualForecastTrustCanBeCancelled=True)
+        result.update(naturalCountdownVisibleWhileMinimized=True, naturalTogglePersisted=True,
+                      naturalTopmostTogglePersisted=True, naturalWindowsDoNotOverlap=True)
         frozen = bool(getattr(sys, "frozen", False))
         bundle = Path(getattr(sys, "_MEIPASS", ".")).resolve()
         tcl_library = Path(str(self.root.tk.call("info", "library"))).resolve()
@@ -969,6 +1093,9 @@ class Panel:
         if self.forecast_window is not None:
             self.forecast_window.close()
             self.forecast_window = None
+        if self.natural_window is not None:
+            self.natural_window.close()
+            self.natural_window = None
         self.root.destroy()
 
 
