@@ -20,7 +20,6 @@ class NaturalResetTests(unittest.TestCase):
         data = _snapshot({
             "rateLimitsByLimitId": {
                 "codex": {"primary": {"windowDurationMins": 10080, "resetsAt": RESET_AT}, "secondary": None},
-                "codex_other": {"primary": {"windowDurationMins": 300, "resetsAt": RESET_AT}},
             },
             "rateLimitResetCredits": {"availableCount": 5},
         })
@@ -28,6 +27,24 @@ class NaturalResetTests(unittest.TestCase):
         self.assertEqual(data["windows"][0]["minutes"], 10080)
         self.assertEqual(data["windows"][0]["label"], "周窗口")
         self.assertNotIn("rateLimitResetCredits", data)
+
+    def test_model_quota_remains_separate_from_the_shared_bucket(self):
+        model_reset = "2026-11-29T03:00:00+00:00"
+        data = _snapshot({
+            "rateLimitsByLimitId": {
+                "codex_other": {"limitName": "独立模型额度", "primary": {"resetsAt": model_reset}},
+                "codex": {"primary": {"resetsAt": RESET_AT}},
+            },
+            "rateLimits": {"limitId": "codex", "primary": {"resetsAt": model_reset}},
+        })
+        self.assertEqual([(w["bucketId"], w["slot"], w["resetsAt"]) for w in data["windows"]],
+                         [("codex", "primary", RESET_AT), ("codex_other", "primary", model_reset)])
+        self.assertEqual(data["windows"][1]["bucketLabel"], "独立模型额度")
+
+    def test_named_legacy_bucket_is_available_without_multi_bucket_map(self):
+        data = _snapshot({"rateLimits": {"limitId": "codex_other",
+                                         "primary": {"resetsAt": RESET_AT}}})
+        self.assertEqual([w["bucketId"] for w in data["windows"]], ["codex_other"])
 
     def test_missing_timezone_is_ignored_and_elapsed_time_never_rolls_forward(self):
         data = _snapshot({"rateLimits": {"primary": {"resetsAt": RESET_AT},

@@ -912,6 +912,20 @@ class Panel:
             assert window.panels[slot].winfo_ismapped(), "缺少自然重置额度窗口"
             assert "北京时间" in window.targets[slot].cget("text")
         assert window.observed.winfo_rooty() + window.observed.winfo_height() <= window.window.winfo_rooty() + window.window.winfo_height()
+        assert not window.bucket_button.winfo_manager()
+        model_reset = (utcnow() + timedelta(hours=1)).isoformat()
+        multi = dict(self.natural_snapshot, windows=[*self.natural_snapshot["windows"],
+            {"bucketId": "codex_demo", "bucketLabel": "模型演示额度", "slot": "primary",
+             "label": "演示窗口", "resetsAt": model_reset}])
+        window.render(multi)
+        assert window.bucket_button.winfo_manager()
+        window.bucket_menu.invoke(1)
+        window.render(multi)
+        assert "模型演示额度" in window.status.cget("text")
+        assert window.targets["primary"].cget("text") == clock_text(model_reset) + " 北京时间"
+        assert not window.panels["secondary"].winfo_manager()
+        window.render(self.natural_snapshot)
+        assert not window.bucket_button.winfo_manager() and window.panels["secondary"].winfo_manager()
         self.natural_topmost_switch.invoke()
         assert not window.window.attributes("-topmost")
         assert load_json(self.data_dir / "settings.json", {}).get("naturalTopmost") is False
@@ -1048,7 +1062,8 @@ class Panel:
         result.update(manualForecastTrustStartsCountdown=True, manualForecastTrustPersisted=True,
                       manualForecastTrustKeepsEvidenceGrade=True, manualForecastTrustCanBeCancelled=True)
         result.update(naturalCountdownVisibleWhileMinimized=True, naturalTogglePersisted=True,
-                      naturalTopmostTogglePersisted=True, naturalWindowsDoNotOverlap=True)
+                      naturalTopmostTogglePersisted=True, naturalWindowsDoNotOverlap=True,
+                      naturalBucketSwitchPreservesWindow=True)
         frozen = bool(getattr(sys, "frozen", False))
         bundle = Path(getattr(sys, "_MEIPASS", ".")).resolve()
         tcl_library = Path(str(self.root.tk.call("info", "library"))).resolve()

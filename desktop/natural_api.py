@@ -1,4 +1,4 @@
-"""Fetch two personal Codex quota windows through the local app server."""
+"""Fetch personal quota windows through the local Codex app server."""
 from __future__ import annotations
 
 import json
@@ -66,13 +66,26 @@ def _result(message):
 
 
 def _snapshot(result, status=None):
-    buckets = result.get("rateLimitsByLimitId")
-    limits = buckets.get("codex") if isinstance(buckets, dict) else None
-    if not isinstance(limits, dict):
-        fallback = result.get("rateLimits")
-        if isinstance(fallback, dict) and fallback.get("limitId") in (None, "codex"):
-            limits = fallback
-    windows = parse_windows(limits)
+    reported = result.get("rateLimitsByLimitId")
+    buckets = {}
+    if isinstance(reported, dict):
+        buckets.update((key, value) for key, value in reported.items()
+                       if isinstance(key, str) and key and isinstance(value, dict))
+    fallback = result.get("rateLimits")
+    if isinstance(fallback, dict):
+        key = fallback.get("limitId")
+        if isinstance(key, str) and key:
+            buckets.setdefault(key, fallback)
+        elif not buckets:
+            buckets["codex"] = fallback
+    windows = []
+    for key in sorted(buckets, key=lambda key: (key != "codex", key)):
+        limits = buckets[key]
+        name = limits.get("limitName")
+        label = " ".join(name.split()) if isinstance(name, str) else ""
+        label = label or ("Codex 主额度" if key == "codex" else " ".join(key.split()))
+        windows.extend(dict(window, bucketId=key, bucketLabel=label[:80])
+                       for window in parse_windows(limits))
     return {"source": SOURCE, "observedAt": utcnow().isoformat(), "windows": windows,
             "status": status or ("额度时间已更新" if windows else "当前额度暂无重置时间")}
 

@@ -45,6 +45,14 @@ class NaturalFloating:
                                      relief="flat", borderwidth=0, cursor="hand2",
                                      font=("Segoe UI", 12), padx=4, pady=0)
         self.hide_button.pack(side="right")
+        self.bucket_button = tk.Menubutton(header, text="切换额度 ▾", bg=BG, fg=ACCENT,
+                                           activebackground=BG, activeforeground="white", relief="flat",
+                                           font=("Microsoft YaHei UI", 9), cursor="hand2")
+        self.bucket_menu = tk.Menu(self.bucket_button, tearoff=False)
+        self.bucket_button.configure(menu=self.bucket_menu)
+        self.bucket_id = tk.StringVar(master=self.window)
+        self.bucket_choices = ()
+        self.snapshot = None
 
         self.panels, self.labels, self.values, self.targets = {}, {}, {}, {}
         interactive = [body, header, title]
@@ -73,9 +81,33 @@ class NaturalFloating:
 
     def render(self, snapshot, now=None):
         snapshot = snapshot if isinstance(snapshot, dict) else {}
+        self.snapshot = snapshot
         now = now or utcnow()
-        windows = {window.get("slot"): window for window in snapshot.get("windows", [])
-                   if isinstance(window, dict) and window.get("slot") in self.panels}
+        groups, labels = {}, {}
+        for window in snapshot.get("windows", []):
+            if not isinstance(window, dict) or window.get("slot") not in self.panels:
+                continue
+            key = window.get("bucketId") or "codex"
+            groups.setdefault(key, {})[window["slot"]] = window
+            labels[key] = window.get("bucketLabel") or "Codex 主额度"
+        choices = tuple(labels.items())
+        if choices != self.bucket_choices:
+            self.bucket_choices = choices
+            self.bucket_menu.delete(0, "end")
+            for key, label in choices:
+                self.bucket_menu.add_radiobutton(
+                    label=label if list(labels.values()).count(label) == 1 else f"{label} ({key})",
+                    variable=self.bucket_id, value=key, command=self.show_selected_bucket)
+        if len(groups) > 1:
+            if not self.bucket_button.winfo_manager():
+                self.bucket_button.pack(side="right", padx=(0, 6))
+        else:
+            self.bucket_button.pack_forget()
+        selected = self.bucket_id.get()
+        if groups and selected not in groups:
+            selected = next(iter(groups))
+            self.bucket_id.set(selected)
+        windows = groups.get(selected) or {}
         if not windows:
             windows["primary"] = {"label": "个人额度"}
         for key, panel in self.panels.items():
@@ -93,8 +125,13 @@ class NaturalFloating:
         source = snapshot.get("source") or ""
         status = snapshot.get("status") or ""
         detail = source if observed and snapshot.get("windows") else " · ".join(filter(None, (source, status)))
+        if labels and (len(labels) > 1 or selected != "codex"):
+            detail = " · ".join(filter(None, (detail, labels.get(selected, ""))))
         self.status.configure(text=detail or "等待个人额度快照")
         self.observed.configure(text="采集 " + clock_text(observed) + " 北京时间" if observed else "")
+
+    def show_selected_bucket(self):
+        self.render(self.snapshot)
 
     def set_topmost(self, enabled):
         self.window.attributes("-topmost", bool(enabled))
