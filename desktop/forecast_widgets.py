@@ -6,7 +6,6 @@ import re
 import tkinter as tk
 from tkinter import ttk
 
-from floating_countdown import work_area
 from panel_logic import clock_text, parse_time, remaining_text, safe_error, utcnow
 
 BG, NAVY, TEAL = "#F0F5F8", "#102C40", "#008A81"
@@ -507,18 +506,17 @@ class ForecastFloating:
         self.label.pack(fill="x")
         self.value = tk.Label(body, text="暂无准确预告", bg=NAVY, fg=WHITE, anchor="w", font=("Microsoft YaHei UI", 20, "bold"))
         self.value.pack(fill="x", pady=(0, 2))
-        self.title = tk.Label(body, bg=NAVY, fg=WHITE, anchor="w", font=("Microsoft YaHei UI", 9))
+        self.title = tk.Label(body, pady=0, bg=NAVY, fg=WHITE, anchor="w", font=("Microsoft YaHei UI", 9))
         self.title.pack(fill="x")
-        self.source = tk.Label(body, bg=NAVY, fg="#8BCDF0", anchor="w", font=("Microsoft YaHei UI", 9))
+        self.source = tk.Label(body, pady=0, bg=NAVY, fg="#8BCDF0", anchor="w", font=("Microsoft YaHei UI", 9))
         self.source.pack(fill="x", pady=(3, 0))
-        self.time = tk.Label(body, bg=NAVY, fg="#B9D0DE", anchor="w", font=("Microsoft YaHei UI", 9))
+        self.time = tk.Label(body, pady=0, bg=NAVY, fg="#B9D0DE", anchor="w", font=("Microsoft YaHei UI", 9))
         self.time.pack(fill="x", pady=(2, 0))
-        self.status = tk.Label(body, bg=NAVY, fg="#FFD091", anchor="w", justify="left", wraplength=self.WIDTH - 30,
+        self.status = tk.Label(body, pady=0, bg=NAVY, fg="#FFD091", anchor="w", justify="left", wraplength=self.WIDTH - 30,
                                font=("Microsoft YaHei UI", 8))
-        self.status.pack(fill="x", pady=(4, 0))
+        self.status.pack(fill="x", pady=(1, 0))
         for widget in (body, self.label, self.value, self.title, self.source, self.time, self.status):
             widget.bind("<Double-Button-1>", lambda event: on_open())
-        self.position()
         self.render(None)
 
     def render(self, event_or_none, now=None, paused=False):
@@ -534,13 +532,6 @@ class ForecastFloating:
 
     def set_topmost(self, enabled):
         self.window.attributes("-topmost", bool(enabled))
-
-    def position(self, bottom_offset=0):
-        left, top, right, bottom = work_area(self.root)
-        offset = max(0, int(bottom_offset or 0))
-        x = max(left, right - self.WIDTH - self.MARGIN)
-        y = max(top, bottom - self.HEIGHT - self.MARGIN - offset)
-        self.window.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
 
     def close(self):
         if self.window.winfo_exists():

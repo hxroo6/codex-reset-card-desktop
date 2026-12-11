@@ -20,6 +20,7 @@ import webbrowser
 from panel_logic import (BEIJING, OUTCOMES, PanelModel, ReminderEngine, clock_text,
                          demo_status, load_json, parse_time, read_status,
                          remaining_text, safe_error, save_json, utcnow)
+from float_layout import FloatLayout, free_rect
 from floating_countdown import FloatingCountdown, automatic_use_view, expiry_reference_view, work_area
 from app_config import MIN_EXPIRY_RESERVE_SECONDS
 from forecast_logic import ForecastStore, demo_forecasts
@@ -344,16 +345,6 @@ class Panel:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def natural_offsets(self):
-        offset = (FloatingCountdown.HEIGHT + 12 if self.floating_window else 0)
-        offset += ForecastFloating.HEIGHT + 12 if self.forecast_window else 0
-        _, top, _, bottom = work_area(self.root)
-        if offset + NaturalFloating.HEIGHT + NaturalFloating.MARGIN > bottom - top:
-            width = max(FloatingCountdown.WIDTH if self.floating_window else 0,
-                        ForecastFloating.WIDTH if self.forecast_window else 0)
-            return 0, width + 12
-        return offset, 0
-
     def update_natural_floating(self, now=None):
         if self.natural_enabled.get():
             if self.natural_window is None:
@@ -361,7 +352,6 @@ class Panel:
                                                       self.open_main_panel, self.natural_topmost.get())
             self.natural_window.set_topmost(self.natural_topmost.get())
             self.natural_window.render(self.natural_snapshot, now)
-            self.natural_window.position(*self.natural_offsets())
         elif self.natural_window is not None:
             self.natural_window.close()
             self.natural_window = None
@@ -408,7 +398,6 @@ class Panel:
                 event = next((row for row in self.forecast_store.rows(now)
                               if row.get("status") in ("upcoming", "scheduled")), None)
             self.forecast_window.render(event, now, paused=not self.forecast_enabled.get())
-            self.forecast_window.position(FloatingCountdown.HEIGHT + 12 if self.floating_window else 0)
         elif self.forecast_window is not None:
             self.forecast_window.close()
             self.forecast_window = None
@@ -486,33 +475,35 @@ class Panel:
             # Public forecasts must never block an important card-use result.
             self.show_notice(notes[0][0], "\n".join(text for _, text in notes), persistent=False)
 
+    def layout_changed(self):
+        self.position_notice()
+        self.save_settings()
+
     def position_notice(self):
+        area = work_area(self.root)
+        occupied, automatic = [], []
+        for timer, key in ((self.floating_window, "cardGeometry"),
+                           (self.forecast_window, "forecastGeometry"),
+                           (self.natural_window, "naturalGeometry")):
+            if timer is None:
+                continue
+            if not hasattr(timer, "layout"):
+                timer.layout = FloatLayout(timer, key, self.settings, self.layout_changed)
+            layout = timer.layout
+            if layout.drag:
+                occupied.append(layout.rect)
+            elif layout.saved():
+                layout.apply(layout.saved(), area)
+                occupied.append(layout.rect)
+            else:
+                automatic.append(layout)
+        for layout in automatic:
+            layout.apply(free_rect(layout.size, area, occupied), area)
+            occupied.append(layout.rect)
         if self.last_notice and self.last_notice.winfo_exists():
-            left, top, right, bottom = work_area(self.root)
-            desktop_bottom = bottom
-            width, height, margin = 440, 225, 16
-            if self.floating_window is not None:
-                # The reminder has a native title bar; the countdown is borderless.
-                bottom -= FloatingCountdown.HEIGHT + 52
-            if self.forecast_window is not None:
-                bottom -= ForecastFloating.HEIGHT + 12
-            natural_in_second_column = False
-            if self.natural_window is not None:
-                _, horizontal_offset = self.natural_offsets()
-                natural_in_second_column = bool(horizontal_offset)
-                if not natural_in_second_column:
-                    bottom -= NaturalFloating.HEIGHT + 12
-            x, y = right - width - margin, bottom - height - margin
-            if y < top + 32 and (self.floating_window or self.forecast_window or self.natural_window):
-                # On short screens put the notice beside the countdown column.
-                column_width = max(FloatingCountdown.WIDTH if self.floating_window else 0,
-                                   ForecastFloating.WIDTH if self.forecast_window else 0,
-                                   NaturalFloating.WIDTH if self.natural_window and not natural_in_second_column else 0)
-                x, y = right - column_width - width - margin - 12, desktop_bottom - height - margin
-                if natural_in_second_column:
-                    y -= NaturalFloating.HEIGHT + 52  # Allow for the native notice title bar.
-            x, y = max(left, x), max(top + 32, y)
-            self.last_notice.geometry(f"{width}x{height}+{x}+{y}")
+            # Include room for the native title bar and frame.
+            x, y, _, _ = free_rect((456, 273), area, occupied)
+            self.last_notice.geometry(f"440x225+{x}+{y}")
 
     def save_session(self):
         value = {"snapshot": self.model.saved(), "liveAttempt": self.live_attempt.isoformat() if self.live_attempt else None,
@@ -1052,10 +1043,7 @@ class Panel:
         from unittest.mock import patch
         area = work_area(self.root)
         short_area = (area[0], area[1], max(area[2], area[0] + 1000), area[1] + 620)
-        with patch.object(sys.modules[__name__], "work_area", return_value=short_area), \
-                patch("forecast_widgets.work_area", return_value=short_area), \
-                patch("natural_floating.work_area", return_value=short_area), \
-                patch("floating_countdown.work_area", return_value=short_area):
+        with patch.object(sys.modules[__name__], "work_area", return_value=short_area):
             self.update_floating()
             self.root.update()
             assert not overlap(self.last_notice, corner), "短屏提醒遮挡卡片浮窗"
@@ -1064,7 +1052,27 @@ class Panel:
             assert not overlap(self.last_notice, natural_corner), "短屏提醒遮挡自然重置浮窗"
         self.update_floating()
         self.root.update()
-        result = {"uiSmoke": "passed", "rows": 3, "notification": "created_and_closed",
+        for timer in (self.floating_window, self.forecast_window, self.natural_window):
+            layout = timer.layout
+            original = layout.rect
+            def gesture(widget, dx, dy):
+                widget.event_generate("<ButtonPress-1>", x=5, y=5)
+                widget.event_generate("<B1-Motion>", x=5 + dx, y=5 + dy)
+                widget.event_generate("<ButtonRelease-1>", x=5, y=5)
+                self.root.update_idletasks()
+            gesture(timer.status, -60, -30)
+            assert layout.rect[0] == original[0] - 60, "拖动未生效"
+            gesture(layout.grips[1], 30, 20)
+            updated = layout.rect
+            assert updated[2:] == (original[2] + 30, original[3] + 20), "放大未生效"
+            self.update_floating()
+            assert layout.rect == updated
+            assert load_json(self.data_dir / "settings.json", {})[layout.key] == list(updated)
+            gesture(layout.grips[0], 45, 30)
+            assert layout.rect[2] < original[2], "缩小未生效"
+            layout.reset()
+            assert layout.rect == original and not layout.saved(), "恢复默认布局失败"
+        result = {"uiSmoke": "passed", "floatMoveResize": True, "rows": 3, "notification": "created_and_closed",
                   "minimizedRoot": self.root.state(), "minimizedNotificationVisible": bool(self.last_notice.winfo_viewable()),
                   "notificationGeometry": self.last_notice.geometry(), "footerVisibleAtMinimumSize": True,
                   "floatingVisibleWhileMinimized": bool(corner.winfo_viewable()), "floatingTogglePersisted": True,

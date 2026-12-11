@@ -4,7 +4,6 @@ from __future__ import annotations
 from math import ceil
 import tkinter as tk
 
-from floating_countdown import work_area
 from panel_logic import clock_text, parse_time, remaining_text, utcnow
 
 BG = "#102C40"
@@ -64,20 +63,19 @@ class NaturalFloating:
             label.pack(side="left")
             value = tk.Label(row, bg=BG, fg="white", font=("Microsoft YaHei UI", 13, "bold"))
             value.pack(side="right")
-            target = tk.Label(panel, bg=BG, fg=MUTED, anchor="e", font=("Microsoft YaHei UI", 9))
+            target = tk.Label(panel, pady=0, bg=BG, fg=MUTED, anchor="e", font=("Microsoft YaHei UI", 9))
             target.pack(fill="x")
             self.panels[key], self.labels[key], self.values[key], self.targets[key] = panel, label, value, target
             interactive.extend([panel, row, label, value, target])
         self.footer = tk.Frame(body, bg=BG)
         self.footer.pack(side="bottom", fill="x")
-        self.status = tk.Label(self.footer, anchor="w", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8))
+        self.status = tk.Label(self.footer, pady=0, anchor="w", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8))
         self.status.pack(fill="x")
-        self.observed = tk.Label(self.footer, anchor="w", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8))
+        self.observed = tk.Label(self.footer, pady=0, anchor="w", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8))
         self.observed.pack(fill="x")
         for widget in [*interactive, self.footer, self.status, self.observed]:
             widget.bind("<Double-Button-1>", lambda event: on_open())
         self.render(None)
-        self.position()
 
     def render(self, snapshot, now=None):
         snapshot = snapshot if isinstance(snapshot, dict) else {}
@@ -116,7 +114,7 @@ class NaturalFloating:
                 continue
             if not panel.winfo_manager():
                 before = self.panels["secondary"] if key == "primary" and self.panels["secondary"].winfo_manager() else self.footer
-                panel.pack(fill="x", before=before, pady=(2, 0))
+                panel.pack(fill="x", before=before)
             label, value, target = quota_window_view(windows[key], now)
             self.labels[key].configure(text=label)
             self.values[key].configure(text=value)
@@ -135,14 +133,6 @@ class NaturalFloating:
 
     def set_topmost(self, enabled):
         self.window.attributes("-topmost", bool(enabled))
-
-    def position(self, bottom_offset=0, right_offset=0):
-        left, top, right, bottom = work_area(self.root)
-        width = min(self.WIDTH, right - left)
-        height = min(self.HEIGHT, bottom - top)
-        x = right - self.MARGIN - width - right_offset
-        y = bottom - self.MARGIN - height - bottom_offset
-        self.window.geometry(f"{width}x{height}{max(left, x):+d}{max(top, y):+d}")
 
     def close(self):
         if self.window.winfo_exists():

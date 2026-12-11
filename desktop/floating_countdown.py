@@ -150,16 +150,10 @@ class FloatingCountdown:
         self.postpone_button = tk.Button(body, text="推迟 2 分钟再使用", command=on_postpone, state="disabled",
                                         bg="#008A81", fg="#FFFFFF", disabledforeground="#8DAAB8",
                                         activebackground="#00726B", activeforeground="#FFFFFF", relief="flat",
-                                        font=("Microsoft YaHei UI", 10), cursor="hand2", pady=5)
-        self.postpone_button.pack(fill="x", pady=(8, 0))
+                                        font=("Microsoft YaHei UI", 10), cursor="hand2", pady=2)
+        self.postpone_button.pack(fill="x", pady=(4, 0))
         for widget in (self.window, body, top, self.value, self.detail, self.expiry, self.status):
             widget.bind("<Double-Button-1>", lambda event: on_open())
-        self.position()
-
-    def position(self):
-        left, top, right, bottom = work_area(self.root)
-        x, y = max(left, right - self.WIDTH - self.MARGIN), max(top, bottom - self.HEIGHT - self.MARGIN)
-        self.window.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
 
     def render(self, view):
         self.value.configure(text=view["value"])
@@ -175,7 +169,6 @@ class FloatingCountdown:
                                        bg="#203F53" if reference else "#008A81",
                                        disabledforeground="#B9D0DE" if reference else "#8DAAB8",
                                        state="normal" if self.on_postpone and view.get("postponeEnabled") else "disabled")
-        self.position()
 
     def set_topmost(self, enabled):
         self.window.attributes("-topmost", bool(enabled))
