@@ -1,6 +1,8 @@
 """Fetch personal quota windows through the local Codex app server."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -81,8 +83,9 @@ def _snapshot(result, status=None):
     windows = []
     for key in sorted(buckets, key=lambda key: (key != "codex", key)):
         limits = buckets[key]
-        name = limits.get("limitName")
-        label = " ".join(name.split()) if isinstance(name, str) else ""
+        label = next((" ".join(name.split()) for name in
+                      (limits.get("limitName"), limits.get("normalModelSlug"))
+                      if isinstance(name, str) and name.strip()), "")
         label = label or ("Codex 主额度" if key == "codex" else " ".join(key.split()))
         windows.extend(dict(window, bucketId=key, bucketLabel=label[:80])
                        for window in parse_windows(limits))
@@ -97,7 +100,55 @@ def _kill(process):
         pass
 
 
+def _read_limits(process):
+    # Background polls need quota windows only. Older servers may reject params.
+    _send(process, "account/rateLimits/read", 2, {"excludeResetCreditDetails": True})
+    response = _receive(process, 2)
+    error = response.get("error")
+    if isinstance(error, dict) and error.get("code") == -32602:
+        _send(process, "account/rateLimits/read", 3)
+        return _receive(process, 3)
+    return response
+
+
+def _credit_snapshot(result):
+    summary = result.get("rateLimitResetCredits")
+    if not isinstance(summary, dict) or type(summary.get("availableCount")) is not int or summary["availableCount"] < 0:
+        raise OSError("Codex 未返回有效的重置卡数量")
+    rows = summary.get("credits")
+    credits = []
+    seen = set()
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or row.get("status") != "available" or row.get("resetType") != "codexRateLimits":
+            continue
+        key, stamp = row.get("id"), row.get("expiresAt")
+        if not isinstance(key, str) or not key or type(stamp) is not int:
+            continue
+        try:
+            expiry = datetime.fromtimestamp(stamp, timezone.utc)
+        except (OverflowError, ValueError, OSError):
+            continue
+        fingerprint = hashlib.sha256(key.encode()).hexdigest()[:10]
+        if fingerprint in seen:
+            raise OSError("重置卡指纹重复")
+        seen.add(fingerprint)
+        credits.append(dict(fingerprint=fingerprint, status="available", expiresAt=expiry.isoformat()))
+    count = summary["availableCount"]
+    if len(credits) > count:
+        raise OSError("重置卡数量与详情不一致")
+    return dict(availableCount=count, credits=credits, detailsAvailable=bool(credits) or count == 0,
+                fetchedAt=utcnow().isoformat(), codexFallback=True)
+
+
+def read_credit_snapshot():
+    return _read_account(True)
+
+
 def read_account_snapshot():
+    return _read_account(False)
+
+
+def _read_account(cards):
     """Return only normalized quota fields. The RPC responses stay in memory."""
     binary = _find_codex()
     process = subprocess.Popen([str(binary), "app-server", "--listen", "stdio://"],
@@ -117,14 +168,18 @@ def read_account_snapshot():
         if "account" not in account_info:
             raise OSError("额度查询无法核对登录状态")
         account = account_info["account"]
+        if cards and (not isinstance(account, dict) or account.get("type") not in ("chatgpt", "chatgptAuthTokens")):
+            raise OSError("无法读取当前 ChatGPT 登录的重置卡")
         if account is None:
             return _snapshot({}, "请先在 Codex 登录 ChatGPT")
         if not isinstance(account, dict):
             raise OSError("无法识别 Codex 登录状态")
         if account.get("type") in {"apiKey", "amazonBedrock"}:
             return _snapshot({}, "当前登录方式无 ChatGPT 额度")
-        _send(process, "account/rateLimits/read", 2)
-        response = _receive(process, 2)
+        if cards:
+            _send(process, "account/rateLimits/read", 2)
+            return _credit_snapshot(_result(_receive(process, 2)))
+        response = _read_limits(process)
         error = response.get("error")
         if isinstance(error, dict):
             detail = str(error.get("message", "")).lower()

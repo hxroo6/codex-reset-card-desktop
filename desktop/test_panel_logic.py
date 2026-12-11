@@ -22,6 +22,36 @@ class PanelLogicTests(unittest.TestCase):
         model.accept(demo_status(NOW), NOW)
         return model
 
+    def test_native_card_read_recovers_transport_errors_only(self):
+        with patch("panel_logic._read_status", side_effect=[RuntimeError("TLS handshake timeout"), {},
+                                                           RuntimeError("HTTP 401")]):
+            with patch("natural_api.read_credit_snapshot", return_value={"availableCount": 2}) as native:
+                self.assertEqual(read_status(True)["live"]["availableCount"], 2)
+                with self.assertRaisesRegex(RuntimeError, "401"):
+                    read_status(True)
+                native.assert_called_once()
+
+    def test_codex_whole_second_expiry_matches_exact_schedule(self):
+        status = demo_status(NOW.replace(microsecond=123456))
+        card = status["live"]["credits"][0]
+        exact = parse_time(card["expiresAt"])
+        card["expiresAt"] = exact.replace(microsecond=0).isoformat()
+        model = PanelModel()
+        model.accept(status, NOW)
+        self.assertFalse(model.cards(NOW)[0]["scheduled"])
+        model.live["codexFallback"] = True
+        self.assertTrue(model.cards(NOW)[0]["scheduled"])
+        self.assertEqual(model.cards(NOW)[0]["expires"], exact)
+        model.live["credits"][0]["expiresAt"] = (exact.replace(microsecond=0) + timedelta(seconds=1)).isoformat()
+        self.assertFalse(model.cards(NOW)[0]["scheduled"])
+
+    def test_missing_schedule_alert_once(self):
+        model = self.sample()
+        model.status.update(cards=[], discoveryFailures=5)
+        engine = ReminderEngine()
+        self.assertTrue(any(title == "重置卡未排程" for title, _ in engine.evaluate(model, NOW)))
+        self.assertFalse(any(title == "重置卡未排程" for title, _ in engine.evaluate(model, NOW)))
+
     def test_unknown_is_not_zero_and_null_lists_safe(self):
         model = PanelModel()
         model.accept({"cards": None, "service": None, "live": {"credits": None}}, NOW)

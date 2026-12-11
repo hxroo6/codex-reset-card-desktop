@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import unittest
 from unittest.mock import patch
 
-from floating_countdown import automatic_use_view
+from floating_countdown import automatic_use_view, expiry_reference_view
 from panel_logic import PanelModel
 
 
@@ -39,6 +39,29 @@ class AutomaticUseViewTests(unittest.TestCase):
         self.assertNotIn("triggerAt", view)
         self.assertNotEqual(view["status"], "距计划自动使用")
         self.assertNotRegex(view["value"], r"\d{2}:\d{2}:\d{2}")
+
+    def test_expiry_reference_does_not_reschedule(self):
+        model = self.sample()
+        original = copy.deepcopy(model.status)
+        view = expiry_reference_view(model, NOW)
+        self.assertEqual(view["value"], "00:13:00")
+        self.assertEqual(view["triggerAt"], (NOW + timedelta(minutes=10)).isoformat())
+        self.assertIn("10:10:00", view["status"])
+        self.assertFalse(view["postponeEnabled"])
+        self.assertEqual(model.status, original)
+        self.assertEqual(automatic_use_view(model, NOW)["value"], "00:10:00")
+
+    def test_reference_ends_without_predicting_redemption(self):
+        self.assertEqual(expiry_reference_view(self.sample(), NOW + timedelta(minutes=13))["value"],
+                         "已到参考时间")
+        self.assertNotIn("referenceAt", expiry_reference_view(self.sample(outcome="reset"), NOW))
+
+    def test_reference_available_for_unscheduled_live_credit(self):
+        model = self.sample()
+        model.status["cards"] = []
+        view = expiry_reference_view(model, NOW)
+        self.assertEqual(view["value"], "00:13:00")
+        self.assertNotIn("triggerAt", view)
 
     def test_counts_down_to_trigger_not_expiry(self):
         view = automatic_use_view(self.sample(trigger_seconds=600), NOW)

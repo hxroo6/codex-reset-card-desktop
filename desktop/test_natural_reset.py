@@ -6,7 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from natural_api import _snapshot
+from unittest.mock import patch, call
+from natural_api import _snapshot, _read_limits, _credit_snapshot
 from natural_floating import quota_window_view
 from natural_reset import read_natural_snapshot
 
@@ -16,6 +17,35 @@ RESET_AT = "2026-11-29T01:00:00+00:00"
 
 
 class NaturalResetTests(unittest.TestCase):
+    def test_quota_alias_uses_model_name_without_merging_windows(self):
+        bucket = {"normalModelSlug": "gpt-example", "primary": {"resetsAt": RESET_AT}}
+        windows = _snapshot({"rateLimitsByLimitId": {"a": bucket, "b": bucket}})["windows"]
+        self.assertEqual([(w["bucketId"], w["bucketLabel"]) for w in windows],
+                         [("a", "gpt-example"), ("b", "gpt-example")])
+
+    def test_lightweight_poll_falls_back_only_for_invalid_params(self):
+        with patch("natural_api._send") as send, patch("natural_api._receive") as receive:
+            receive.side_effect = [{"error": {"code": -32602}}, {"result": {}}, {"error": {"code": 401}}]
+            self.assertEqual(_read_limits(None), {"result": {}})
+            self.assertEqual(send.call_args_list, [
+                call(None, "account/rateLimits/read", 2, {"excludeResetCreditDetails": True}),
+                call(None, "account/rateLimits/read", 3)])
+            self.assertEqual(_read_limits(None)["error"]["code"], 401)
+            self.assertEqual(send.call_count, 3)
+
+    def test_reset_credit_projection(self):
+        card = dict(id="private-credit-id", status="available", resetType="codexRateLimits",
+                    expiresAt=int(NOW.timestamp()))
+        summary = dict(availableCount=3, credits=[card, dict(card, expiresAt=None),
+                                                  dict(card, status="redeemed"), dict(card, resetType="unknown")])
+        data = _credit_snapshot({"rateLimitResetCredits": summary})
+        self.assertEqual(len(data["credits"]), 1)
+        self.assertEqual(data["availableCount"], 3)
+        self.assertNotIn(card["id"], str(data))
+        self.assertEqual(data["credits"][0]["expiresAt"], NOW.isoformat())
+        summary["credits"] = None
+        self.assertFalse(_credit_snapshot({"rateLimitResetCredits": summary})["detailsAvailable"])
+
     def test_primary_can_be_the_only_weekly_window(self):
         data = _snapshot({
             "rateLimitsByLimitId": {

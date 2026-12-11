@@ -125,7 +125,7 @@ def clean_status(value):
         raise ValueError("状态格式不是 JSON 对象")
     result = {k: copy.deepcopy(value[k]) for k in (
         "armed", "leadTimeSeconds", "cacheReady", "lastDiscoveryAt", "nextDiscoveryAt",
-        "availableCount", "detailsAvailable", "timingReady", "timingReadError", "upstreamVersion", "upstreamCompatible") if k in value}
+        "availableCount", "detailsAvailable", "discoveryFailures", "timingReady", "timingReadError", "upstreamVersion", "upstreamCompatible") if k in value}
     service = value.get("service")
     result["service"] = {k: service[k] for k in ("installed", "running", "manager") if k in service} if isinstance(service, dict) else {}
     cards = value.get("cards")
@@ -137,7 +137,7 @@ def clean_status(value):
         result["lastAction"] = {k: safe_error(action[k]) for k in ("at", "fingerprint", "kind", "outcome", "message") if k in action}
     live = value.get("live")
     if isinstance(live, dict):
-        result["live"] = {k: live[k] for k in ("availableCount", "detailsAvailable", "fetchedAt") if k in live}
+        result["live"] = {k: live[k] for k in ("availableCount", "detailsAvailable", "fetchedAt", "codexFallback") if k in live}
         credits = live.get("credits")
         credits = credits if isinstance(credits, list) else []
         result["live"]["credits"] = [{k: card[k] for k in ("fingerprint", "status", "expiresAt") if k in card}
@@ -180,6 +180,22 @@ def child_proxy_env():
 
 
 def read_status(refresh=False):
+    try:
+        return _read_status(refresh)
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        transient = network_error_details(exc)["kind"] in {"timeout", "connection", "tls", "dns"}
+        if not refresh or not (transient or isinstance(exc, subprocess.TimeoutExpired)):
+            raise
+        try:
+            from natural_api import read_credit_snapshot
+            status = _read_status(False)
+            status["live"] = read_credit_snapshot()
+            return status
+        except Exception:
+            raise exc from None
+
+
+def _read_status(refresh):
     binary = default_binary()
     if not binary.is_file():
         raise RuntimeError(f"未找到原工具：{binary}")
@@ -249,6 +265,11 @@ class PanelModel:
             return "原服务缓存", self.status, cached_at
         return "尚未成功查询", {}, None
 
+    def missing_schedule(self, now=None):
+        if self.stale(now) or self.status.get("armed") is not True or self.status.get("service", {}).get("running") is not True:
+            return []
+        return [card for card in self.cards(now) if not card["recorded"]]
+
     def stale(self, now=None):
         now = now or utcnow()
         source, _, at = self.source()
@@ -272,6 +293,10 @@ class PanelModel:
                 continue
             fingerprint = str(card.get("fingerprint", "未知"))
             original = cached.get(fingerprint, {})
+            # Codex returns whole seconds. Restore precision only for the same fingerprint and second.
+            exact = parse_time(original.get("expiresAt"))
+            if data.get("codexFallback") is True and exact and exact.replace(microsecond=0) == expires:
+                expires = exact
             # Live expiry may have changed while daemon cache is old.
             # Never attach the old cache trigger to a newly observed expiry.
             trigger = expires - timedelta(seconds=lead) if lead is not None else None
@@ -311,6 +336,14 @@ class ReminderEngine:
                     threshold = min(unseen)
                     label = {86400: "24 小时", 3600: "1 小时", 600: "10 分钟"}[threshold]
                     notes.append(("卡片到期提醒", f"卡 {card['fingerprint']} 已进入最后 {label}；距到期 {remaining_text(remaining)}。"))
+        missing = model.missing_schedule(now)
+        failures = model.status.get("discoveryFailures", 0)
+        if missing and failures:
+            for card in missing:
+                key = "unscheduled:" + card["fingerprint"] + ":" + card["expires"].isoformat()
+                if key not in seen:
+                    notes.append(("重置卡未排程", f"后台发现失败 {failures} 次，{clock_text(card['expires'])} 到期的卡尚无自动使用计划。"))
+                    seen[key] = now.isoformat()
         service = model.status.get("service", {})
         signature = "running" if service.get("running") is True else ("stopped" if service.get("installed") is True else "missing" if service.get("installed") is False else "unknown")
         if not model.local_error and not model.loaded_from_disk and signature != "unknown":

@@ -95,6 +95,9 @@ def add_schedule_timing(status):
     try:
         state_path, _, _ = _paths()
         current = _read(state_path)
+        failures = current.get("discoveryFailures")
+        if type(failures) is int and failures > 0:
+            result["discoveryFailures"] = failures
         raw_cards = current.get("cards", [])
         ready = True
         for card in result.get("cards", []):

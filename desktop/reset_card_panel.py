@@ -20,7 +20,7 @@ import webbrowser
 from panel_logic import (BEIJING, OUTCOMES, PanelModel, ReminderEngine, clock_text,
                          demo_status, load_json, parse_time, read_status,
                          remaining_text, safe_error, save_json, utcnow)
-from floating_countdown import FloatingCountdown, automatic_use_view, work_area
+from floating_countdown import FloatingCountdown, automatic_use_view, expiry_reference_view, work_area
 from app_config import MIN_EXPIRY_RESERVE_SECONDS
 from forecast_logic import ForecastStore, demo_forecasts
 from forecast_sources import SOURCES, collect_forecasts
@@ -104,6 +104,7 @@ class Panel:
         self.sound = tk.BooleanVar(value=bool(self.settings.get("sound", True)))
         self.auto_live = tk.BooleanVar(value=bool(self.settings.get("autoLive", True)))
         self.floating_enabled = tk.BooleanVar(value=bool(self.settings.get("floatingCountdown", True)))
+        self.reference_mode = tk.BooleanVar(value=self.settings.get("expiryReference") is True)
         self.floating_topmost = tk.BooleanVar(value=bool(self.settings.get("floatingTopmost", True)))
         self.floating_window = None
         self.forecast_enabled = tk.BooleanVar(value=bool(self.settings.get("publicForecasts", True)))
@@ -265,6 +266,7 @@ class Panel:
 
     def save_settings(self):
         self.settings.update(sound=self.sound.get(), autoLive=self.auto_live.get(),
+                             expiryReference=self.reference_mode.get(),
                              floatingCountdown=self.floating_enabled.get(), floatingTopmost=self.floating_topmost.get(),
                              publicForecasts=self.forecast_enabled.get(), forecastFloating=self.forecast_floating_enabled.get(),
                              forecastTopmost=self.forecast_topmost.get(), naturalFloating=self.natural_enabled.get(),
@@ -290,14 +292,16 @@ class Panel:
         if self.floating_enabled.get():
             if self.floating_window is None:
                 self.floating_window = FloatingCountdown(self.root, self.hide_floating, self.open_main_panel,
-                                                         self.floating_topmost.get(), on_postpone=self.postpone)
+                                                         self.floating_topmost.get(), on_postpone=self.postpone,
+                                                         reference_mode=self.reference_mode, on_mode=self.toggle_floating)
             self.floating_window.set_topmost(self.floating_topmost.get())
-            view = automatic_use_view(self.model, now)
+            render_view = expiry_reference_view if self.reference_mode.get() else automatic_use_view
+            view = render_view(self.model, now)
             if self.postpone_busy:
                 view.update(postponeEnabled=False, postponeBusy=True, controlMessage="正在安全更新后台计划…")
-            elif self.busy:
+            elif self.busy and not self.reference_mode.get():
                 view.update(postponeEnabled=False, controlMessage="正在读取状态，请稍候")
-            elif self.control_message and time.monotonic() < self.control_message_until:
+            elif not self.reference_mode.get() and self.control_message and time.monotonic() < self.control_message_until:
                 view["controlMessage"] = self.control_message
             self.floating_window.render(view)
         elif self.floating_window is not None:
@@ -555,7 +559,7 @@ class Panel:
 
     def postpone(self):
         """Move only the displayed card's current plan; keep all I/O off Tk."""
-        if self.postpone_busy or self.busy:
+        if self.reference_mode.get() or self.postpone_busy or self.busy:
             return
         view = automatic_use_view(self.model)
         if not view.get("postponeEnabled"):
@@ -647,7 +651,7 @@ class Panel:
                 self.blocked = False
                 self.failures = 0
                 self.next_live = utcnow() + timedelta(minutes=5)
-                self.add_history("在线只读查询", "已更新服务端快照；此操作不向原服务写入卡片。")
+                self.add_history("Codex 备用只读查询" if result.get("live", {}).get("codexFallback") else "在线只读查询", "已更新服务端快照；此操作不向原服务写入卡片。")
         self.evaluate_reminders()
         self.save_session()
         self.render()
@@ -699,13 +703,20 @@ class Panel:
         stale = self.model.stale(now)
         timing_unknown = status.get("timingReady") is False
         prefix = "陈旧快照 / 状态未确认" if stale else "本地执行计划待确认" if timing_unknown else "快照已更新"
+        missing = self.model.missing_schedule(now)
+        if missing:
+            prefix = f"{len(missing)} 张卡尚未排程"
+            if status.get("discoveryFailures"):
+                prefix += f" · 后台发现失败 {status['discoveryFailures']} 次"
+        if data.get("codexFallback"):
+            source = "Codex 备用只读查询"
         banner = f"{prefix}  ·  {source}  ·  快照时间：{clock_text(source_at)}"
         error = self.model.live_error or self.model.local_error or status.get("timingReadError", "")
         if error:
             banner += "\n最近错误：" + (error if len(error) <= 180 else error[:180] + "…（完整信息见历史）")
         if self.blocked:
             banner += "\n自动在线查询已暂停（401 / 403 / 429）；处理原因后可手动刷新。"
-        self.banner.configure(text=banner, bg="#FFF0D8" if stale or timing_unknown else "#E0F2ED", fg=ORANGE if stale or timing_unknown else "#23685D")
+        self.banner.configure(text=banner, bg="#FFF0D8" if stale or timing_unknown or missing else "#E0F2ED", fg=ORANGE if stale or timing_unknown or missing else "#23685D")
         cards = self.model.cards(now)
         self.next_card.configure(text=("最近到期  " + remaining_text((cards[0]["expires"] - now).total_seconds())) if cards else
                                  "尚无可显示的到期卡片" if known_count and count == 0 else "等待卡片有效期详情")
@@ -900,6 +911,13 @@ class Panel:
         self.root.update_idletasks()
         self.smoke_natural()
         self.smoke_postpone_before = parse_time(automatic_use_view(self.model)["triggerAt"])
+        self.floating_window.modes[1].invoke()
+        assert load_json(self.data_dir / "settings.json", {}).get("expiryReference") is True
+        assert self.floating_window.detail.cget("text").startswith("参考时间")
+        assert self.floating_window.postpone_button.cget("state") == "disabled"
+        assert parse_time(automatic_use_view(self.model)["triggerAt"]) == self.smoke_postpone_before
+        self.floating_window.modes[0].invoke()
+        assert self.floating_window.detail.cget("text").startswith("计划")
         self.smoke_other_triggers = [item.get("nextAttemptAt") or item["triggerAt"] for item in self.demo_snapshot["cards"][1:]]
         self.smoke_live_before = copy.deepcopy(self.model.live)
         self.smoke_postpone_count = 0
